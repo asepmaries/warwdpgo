@@ -11,12 +11,12 @@
  *   - lead.txt            : offset ms (negatif = sebelum target, positif = setelah)
  *   - user_server_wdp.txt : daftar akun `userId|zoneId` (atau `userId:zoneId`)
  *
- * Keamanan & Konfigurasi Master VPS:
+ * Konfigurasi Cloudflare Token API:
  *   - Jangan hardcode secret produksi di file ini.
- *   - Set URL via env `MASTER_URL` atau `--url`; secret hanya opsional untuk kompatibilitas.
- *   - Default memakai Master VPS di 8.219.114.40:3389; `--url` dapat menggantinya.
+ *   - Set URL via env `MASTER_URL` atau `--url` bila perlu.
+ *   - Default: https://wdp.mysuperapps.my.id (mastervps/cloudflare-api).
  *
- * Default eksekusi LIVE langsung; gunakan --dry-run untuk cek file + /health + clock saja.
+ * Default eksekusi LIVE langsung; gunakan --dry-run untuk validasi input lokal tanpa panggilan API.
  *
  * Setelah inquiry sukses (orderId), worker melanjutkan otomatis:
  *   POST /games/v1/order/payment -> txnId -> poll GET /games/v1/transaction/{txnId}
@@ -35,8 +35,8 @@ error_reporting(E_ALL & ~E_DEPRECATED);
 // ======================================================================
 // KONFIGURASI DEFAULT (tanpa hardcoded secret produksi)
 // ======================================================================
-const WORKER_VERSION               = '2.2.8';
-const DEFAULT_MASTER_URL           = 'http://8.219.114.40:3389';
+const WORKER_VERSION               = '2.5.4';
+const DEFAULT_MASTER_URL           = 'https://wdp.mysuperapps.my.id';
 const DEFAULT_VOUCHER              = 'WARWDPGG';
 const DEFAULT_PRODUCT_ID           = 19;
 const DEFAULT_PRODUCT_ITEM_ID      = 366;
@@ -47,59 +47,208 @@ const PAYMENT_CONNECT_TO_MS        = 2200;
 const PAYMENT_TIMEOUT_MS           = 5200;
 const TRANSACTION_POLL_DELAYS_MS   = [90, 120, 160, 220, 300, 420, 560, 750, 950];
 
-const DEFAULT_PRE_MINT_MS          = 55000; // T - 55s: cukup untuk reload lambat (~35s) + antrean 10 worker (~10s), umur token <= 55s
-const DEFAULT_TOKEN_TIMEOUT_MS     = 70000; // Batas timeout tunggal /token (tetap dipotong oleh sisa waktu ke target - cutoff)
-const DEFAULT_MAX_TOKEN_AGE_MS     = 90000; // Batas maks umur token saat fire (TTL Google ~120s)
-const DEFAULT_MINT_CUTOFF_MS       = 500;   // Batas aman min sebelum T=0; lewat ini = abort
+const DEFAULT_PRE_MINT_MS          = 55000; // T - 55s: mulai satu klaim batch sebelum target
+const DEFAULT_TOKEN_TIMEOUT_MS     = 100000; // Batas timeout koneksi long poll /v1/claim
+const STOCK_WAIT_TIMEOUT_MS        = 90000; // Maksimal menunggu stok kosong sejak mulai klaim
+const DEFAULT_MAX_TOKEN_AGE_MS     = 90000; // Batas maks waktu sejak klaim sampai fire; API global tidak memberi mintedAt
 const DEFAULT_MAX_LATE_MS          = 150;   // Batas keterlambatan maks tepat sebelum executePreparedHandles()
 const DEFAULT_WARMUP_LEAD_MS       = 2500;  // T - 2.5s warm TLS pool ke gopay.co.id
+const CLAIM_RESPONSE_MARGIN_MS     = 300;   // Ruang untuk respons API tiba sebelum pemanasan koneksi
 const DEFAULT_PREPARE_LEAD_MS      = 900;   // T - 0.9s siapkan handle cURL
 
-const DEFAULT_CLOCK_WARN_MS   = 250;   // Peringatan selisih jam Master vs Worker
-const DEFAULT_CLOCK_MAX_MS    = 1000;  // Batas toleransi selisih jam
 const MIN_TOKEN_LENGTH        = 50;
 
-// Sama seperti tes.php: satu log baru per eksekusi, output tetap tampil di terminal.
+// Classic CLI: terminal berwarna, loghasil.txt tetap teks polos.
 function startWorkerLog(): void {
-    $logFile = __DIR__ . '/loghasil.txt';
-    $logHandle = @fopen($logFile, 'w');
-    if ($logHandle === false) {
-        fwrite(STDERR, '[' . formatWallTime4() . "] Tidak bisa buka loghasil.txt untuk tulis. Lanjut tanpa logging file.\n");
-        $logHandle = null;
-    } else {
-        fwrite($logHandle, '[' . formatWallTime4() . '] Mulai war.php v' . WORKER_VERSION . ' host=' . php_uname('n') . "\n");
-        fflush($logHandle);
+    $GLOBALS['WORKER_LOG_STARTED'] = formatWallTime4();
+    $GLOBALS['WORKER_LOG_METRICS'] = [];
+    $logHandle = @fopen(__DIR__ . '/loghasil.txt', 'w');
+    $GLOBALS['WORKER_LOG_HANDLE'] = $logHandle ?: null;
+    if (!$logHandle) {
+        workerStderr('[WARN] Tidak bisa buka loghasil.txt untuk tulis. Lanjut tanpa logging file.');
     }
-
-    $GLOBALS['WORKER_LOG_HANDLE'] = $logHandle;
-    ob_start(static function (string $buffer) use (&$logHandle): string {
-        if ($logHandle !== null && $buffer !== '') {
-            fwrite($logHandle, $buffer);
-            fflush($logHandle);
-        }
+    // Tetap tangkap output echo biasa, misalnya --help dan --version.
+    ob_start(static function (string $buffer): string {
+        workerWriteFile($buffer);
         return $buffer;
     }, 1);
     ob_implicit_flush(true);
-
-    register_shutdown_function(static function () use (&$logHandle): void {
-        @ob_end_flush();
-        if ($logHandle !== null) {
-            fwrite($logHandle, '[' . formatWallTime4() . "] Selesai\n");
-            fclose($logHandle);
+    register_shutdown_function(static function (): void {
+        if (ob_get_level() > 0) @ob_end_flush();
+        $handle = $GLOBALS['WORKER_LOG_HANDLE'] ?? null;
+        if (is_resource($handle)) {
+            fclose($handle);
             $GLOBALS['WORKER_LOG_HANDLE'] = null;
         }
     });
 }
 
-function workerStderr(string $message): void {
-    $message = (string) preg_replace('/^\[(?:FATAL|WARN)\]\s*/', '', trim($message));
-    $line = '[' . formatWallTime4() . '] ' . $message . "\n";
-    fwrite(STDERR, $line);
-    $logHandle = $GLOBALS['WORKER_LOG_HANDLE'] ?? null;
-    if (is_resource($logHandle)) {
-        fwrite($logHandle, $line);
-        fflush($logHandle);
+function workerCleanText(string $value): string {
+    // Buang escape/control characters dari pesan eksternal; pertahankan newline.
+    $value = (string) preg_replace('/\x1b\[[0-?]*[ -\/]*[@-~]/', '', $value);
+    return (string) preg_replace('/[\x00-\x09\x0B-\x1F\x7F]/', '', $value);
+}
+
+function workerWriteFile(string $plain): void {
+    $handle = $GLOBALS['WORKER_LOG_HANDLE'] ?? null;
+    if (is_resource($handle) && $plain !== '') {
+        fwrite($handle, workerCleanText($plain));
+        fflush($handle);
     }
+}
+
+function workerColorEnabled($stream): bool {
+    return getenv('NO_COLOR') === false && getenv('TERM') !== 'dumb'
+        && function_exists('stream_isatty') && stream_isatty($stream);
+}
+
+function workerOutput(string $plain, ?string $color = null, bool $stderr = false): void {
+    $plain = workerCleanText($plain);
+    workerWriteFile($plain);
+    $stream = $stderr ? STDERR : STDOUT;
+    if ($color !== null && workerColorEnabled($stream)) {
+        fwrite($stream, "\033[{$color}m" . $plain . "\033[0m");
+    } else {
+        fwrite($stream, $plain);
+    }
+}
+
+function workerStatusColor(string $status): string {
+    return [
+        'INIT' => '36', 'INFO' => '36', 'CLOCK' => '36', 'SEND' => '36',
+        'OK' => '32', 'READY' => '32', 'SAVE' => '32', 'DONE' => '32',
+        'WAIT' => '33', 'WARN' => '33', 'RETRY' => '33', 'TOKEN' => '35',
+        'FAIL' => '31', 'FATAL' => '31', 'SKIP' => '90', 'TLS' => '32',
+        'PAY' => '36',
+    ][$status] ?? '36';
+}
+
+function workerEmitLine(string $status, string $message, ?string $timestamp = null, bool $stderr = false): void {
+    $stamp = '[' . ($timestamp ?? formatWallTime4()) . ']';
+    $label = sprintf('[%-5s]', $status);
+    $message = workerCleanText($message);
+    $message = str_replace("\n", "\n" . str_repeat(' ', strlen($stamp . ' ' . $label . ' ')), trim($message));
+    $plain = "{$stamp} {$label} {$message}\n";
+    workerWriteFile($plain);
+    $stream = $stderr ? STDERR : STDOUT;
+    if (workerColorEnabled($stream)) {
+        $color = workerStatusColor($status);
+        $body = in_array($status, ['FAIL', 'FATAL'], true) ? "\033[{$color}m{$message}\033[0m" : $message;
+        fwrite($stream, "\033[90m{$stamp}\033[0m \033[{$color}m{$label}\033[0m {$body}\n");
+    } else {
+        fwrite($stream, $plain);
+    }
+}
+
+function workerStderr(string $message): void {
+    $status = preg_match('/^\[FATAL\]/', trim($message)) ? 'FATAL' : 'WARN';
+    $message = (string) preg_replace('/^\[(?:FATAL|WARN)\]\s*/', '', trim($message));
+    workerEmitLine($status, $message, null, true);
+}
+
+function workerField(string $label, string $value, ?string $color = null): void {
+    workerOutput(sprintf("  %-14s: %s\n", $label, str_replace("\n", ' ', $value)), $color);
+}
+
+function workerHeader(string $workerId, string $masterUrl, string $mode, array $orders, int $targetEpochMs, int $leadMs, bool $dryRun): void {
+    $GLOBALS['WORKER_MASTER_URL'] = $masterUrl;
+    $rule = str_repeat('=', 60);
+    workerOutput($rule . "\n  WAR.PHP v" . WORKER_VERSION . " | WORKER VPS\n" . $rule . "\n", '36');
+    workerField('Date', date('d-m-Y'));
+    workerField('Worker', $workerId);
+    workerField('Master', $masterUrl);
+    workerField('Mode', $mode . ($dryRun ? ' | DRY-RUN' : ''));
+    workerField('Account', (string) count($orders), '33');
+    workerField('Target', formatWibMs($targetEpochMs), '36');
+    workerField('Epoch', (string) $targetEpochMs);
+    workerField('Lead', sprintf('%+d ms', $leadMs));
+    workerOutput(str_repeat('-', 60) . "\n\n", '90');
+    workerEmitLine('INIT', 'Worker started', $GLOBALS['WORKER_LOG_STARTED'] ?? null);
+    $GLOBALS['WORKER_LOG_HEADER'] = true;
+}
+
+function workerSummarySection(string $title): void {
+    workerOutput("\n  {$title}\n", '36');
+    workerOutput('  ' . str_repeat('-', 58) . "\n", '90');
+}
+
+function workerLogSummary(array $orders, array $latest, int $totalRequests, string $payment): void {
+    $success = 0;
+    $failed = 0;
+    foreach ($latest as $r) {
+        if ($r['verdict'] === 'success') $success++;
+        else $failed++;
+    }
+    $rule = str_repeat('=', 60);
+    workerOutput("\n{$rule}\n  SESSION SUMMARY\n{$rule}\n", '36');
+
+    workerSummarySection('CONNECTION');
+    $metrics = $GLOBALS['WORKER_LOG_METRICS'] ?? [];
+    workerField('Token API', (string) ($GLOBALS['WORKER_MASTER_URL'] ?? DEFAULT_MASTER_URL));
+    $tls = isset($metrics['tlsMs']) ? sprintf('%.1f ms', $metrics['tlsMs']) : 'N/A';
+    if (isset($metrics['tlsHttp']) && ($metrics['tlsHttp'] < 200 || $metrics['tlsHttp'] >= 300)) {
+        $tls .= ' (HTTP ' . $metrics['tlsHttp'] . ')';
+    }
+    workerField('TLS Warmup', $tls);
+
+    workerSummarySection('REQUEST RESULT');
+    workerField('Total Request', (string) $totalRequests);
+    workerField('Total Account', (string) count($orders));
+    workerField('Success', (string) $success, '32');
+    workerField('Failed', (string) $failed, $failed ? '31' : '90');
+    workerField('Not processed', (string) (count($orders) - $success - $failed));
+    workerField('Payment', $payment);
+
+    workerSummarySection('ACCOUNT RESULT');
+    $labels = ['success'=>'ORDER CREATED', 'stop'=>'VOUCHER OUT OF STOCK', 'captcha'=>'CAPTCHA ERROR',
+        'suspicious'=>'HTTP 429', 'skip_user'=>'ALREADY REDEEMED / LIMIT', 'user_invalid'=>'INVALID USER',
+        'bad_request'=>'BAD REQUEST', 'network'=>'NETWORK ERROR', 'unknown'=>'UNKNOWN'];
+    if (count($orders) === 1) {
+        $order = $orders[0];
+        workerField('User ID', (string) $order['userId'], '33');
+        workerField('Server ID', (string) $order['zoneId'], '33');
+        $r = $latest[$order['userId'] . '|' . $order['zoneId']] ?? null;
+        if ($r === null) {
+            workerField('HTTP Status', 'N/A');
+            workerField('Result', 'NOT PROCESSED', '90');
+        } else {
+            $color = $r['verdict'] === 'success' ? '32' : '31';
+            workerField('HTTP Status', (string) $r['status'], $color);
+            workerField('Result', $labels[$r['verdict']] ?? strtoupper($r['verdict']), $color);
+            if ($r['msg'] !== '') workerField('Message', $r['msg']);
+            if (!empty($r['orderId'])) workerField('Order ID', (string) $r['orderId']);
+        }
+    } else {
+        $rows = [];
+        $widths = [2, 7, 6, 4];
+        foreach ($orders as $i => $order) {
+            $r = $latest[$order['userId'] . '|' . $order['zoneId']] ?? null;
+            $row = [sprintf('%02d', $i + 1), (string) $order['userId'], (string) $order['zoneId'],
+                $r === null ? 'N/A' : (string) $r['status'],
+                $r === null ? 'NOT PROCESSED' : ($labels[$r['verdict']] ?? strtoupper($r['verdict']))];
+            for ($j = 0; $j < 4; $j++) $widths[$j] = max($widths[$j], strlen($row[$j]));
+            $rows[] = [$row, $r];
+        }
+        $fmt = '  %-' . $widths[0] . 's  %-' . $widths[1] . 's  %-' . $widths[2]
+            . 's  %-' . $widths[3] . 's  %s' . "\n";
+        workerOutput(sprintf($fmt, 'NO', 'USER ID', 'SERVER', 'HTTP', 'RESULT'), '36');
+        foreach ($rows as [$row, $r]) {
+            $color = $r === null ? '90' : ($r['verdict'] === 'success' ? '32' : '31');
+            // Warna hanya tampilan terminal; isi tabel pada loghasil.txt identik.
+            workerOutput(sprintf($fmt, ...$row), $color);
+        }
+        // Pertahankan informasi detail hasil tanpa memperlebar tabel utama.
+        foreach ($rows as [$row, $r]) {
+            if ($r === null || ($r['msg'] === '' && empty($r['orderId']))) continue;
+            $detail = [];
+            if ($r['msg'] !== '') $detail[] = 'Message: ' . str_replace("\n", ' ', $r['msg']);
+            if (!empty($r['orderId'])) $detail[] = 'Order ID: ' . $r['orderId'];
+            workerOutput('  [' . $row[1] . '|' . $row[2] . '] ' . implode(' | ', $detail) . "\n");
+        }
+    }
+    workerOutput("\n");
+    workerField('Finished', formatWallTime4() . ' WIB');
+    workerOutput($rule . "\n", '36');
 }
 
 // ======================================================================
@@ -132,8 +281,24 @@ function formatWallTime4(?float $timestamp = null): string {
         . '.' . sprintf('%04d', $ticks % 10000);
 }
 
-function workerLine(string $message, ?string $timestamp = null): void {
-    echo '[' . ($timestamp ?? formatWallTime4()) . '] ' . $message . "\n";
+function workerLine(string $message, ?string $timestamp = null, ?string $status = null): void {
+    if ($status === null) {
+        $status = 'INFO';
+        if (strpos($message, 'Ready master') === 0 || strpos($message, 'Token siap') === 0) $status = 'OK';
+        elseif (strpos($message, 'Selisih jam') === 0) $status = strpos($message, 'melebihi') !== false || strpos($message, 'belum tersedia') !== false || strpos($message, 'melampaui') !== false ? 'WARN' : 'CLOCK';
+        elseif (strpos($message, 'Menunggu') === 0) $status = 'WAIT';
+        elseif (strpos($message, 'Token API belum siap') === 0) $status = 'WARN';
+        elseif (strpos($message, 'Meminta') === 0) $status = 'TOKEN';
+        elseif (preg_match('/^Pemanasan koneksi: HTTP (\d+)/', $message, $m)) $status = (int)$m[1] >= 200 && (int)$m[1] < 300 ? 'TLS' : 'WARN';
+        elseif (strpos($message, 'Siap ') === 0) $status = 'READY';
+        elseif (strpos($message, 'Mengirim ') === 0) $status = 'SEND';
+        elseif (strpos($message, 'Retry ') === 0 || strpos($message, 'ulang 1x') !== false) $status = 'RETRY';
+        elseif (strpos($message, 'Hasil disimpan') === 0) $status = 'SAVE';
+        elseif (strpos($message, 'dilewati') !== false) $status = 'SKIP';
+        elseif (strpos($message, 'Mode --dry-run') === 0) $status = 'SKIP';
+        elseif (strpos($message, 'Payment ') === 0 || strpos($message, 'Memulai payment') === 0) $status = 'PAY';
+    }
+    workerEmitLine($status, $message, $timestamp);
 }
 
 function formatWibMs(int $epochMs): string {
@@ -161,12 +326,10 @@ function sleepUntilWallMs(int $targetEpochMs): void {
 
 function printUsage(): void {
     echo "Penggunaan: php war.php [opsi]\n\n";
-    echo "Opsi Master VPS & Keamanan:\n";
-    echo "  --url URL              URL Master VPS (default env MASTER_URL / " . DEFAULT_MASTER_URL . ")\n";
-    echo "  --secret SECRET        Opsional untuk master lama yang masih memakai secret\n";
-    echo "  --secret-file PATH     Baca secret dari file (trim whitespace)\n";
-    echo "  --cacert PATH          Custom CA cert PEM untuk HTTPS Master VPS\n";
-    echo "  --allow-insecure-http  Izinkan HTTP non-loopback selain Master VPS default\n";
+    echo "Opsi Cloudflare Token API & Keamanan:\n";
+    echo "  --url URL              URL Token API (default env MASTER_URL / " . DEFAULT_MASTER_URL . ")\n";
+    echo "  --cacert PATH          Custom CA cert PEM untuk HTTPS Token API\n";
+    echo "  --allow-insecure-http  Izinkan HTTP non-loopback untuk koneksi privat\n";
     echo "  --worker-id ID         Nama identitas VPS ini (default hostname:pid)\n\n";
     echo "Opsi Jadwal & Data (default baca file .txt di folder yang sama):\n";
     echo "  --at HH:MM[:SS[.mmm]]  Override waktu.txt (WIB)\n";
@@ -176,24 +339,18 @@ function printUsage(): void {
     echo "  --orders-file PATH     Path file order (default ./user_server_wdp.txt)\n";
     echo "  --limit N              Ambil N order pertama saja\n\n";
     echo "Opsi Batas Waktu, Jam & Eksekusi:\n";
-    echo "  --pre-mint-ms N        Jadwal POST /token sebelum target (default " . DEFAULT_PRE_MINT_MS . ")\n";
-    echo "  --token-timeout-ms N   Batas maks timeout 1 request /token (default " . DEFAULT_TOKEN_TIMEOUT_MS . ")\n";
-    echo "  --max-token-age-ms N   Batas maks umur token saat fire (default " . DEFAULT_MAX_TOKEN_AGE_MS . ")\n";
-    echo "  --mint-cutoff-ms N     Batas aman min ms sebelum target (default " . DEFAULT_MINT_CUTOFF_MS . ")\n";
+    echo "  --pre-mint-ms N        Jadwal satu klaim batch sebelum target (default " . DEFAULT_PRE_MINT_MS . ")\n";
+    echo "  --token-timeout-ms N   Timeout koneksi klaim batch (default " . DEFAULT_TOKEN_TIMEOUT_MS . ")\n";
+    echo "                         API menunggu stok sampai sebelum pemanasan koneksi\n";
+    echo "  --max-token-age-ms N   Batas maks waktu sejak klaim sampai fire (default " . DEFAULT_MAX_TOKEN_AGE_MS . ")\n";
     echo "  --max-late-ms N        Batas keterlambatan maks tepat sebelum kirim inquiry (default " . DEFAULT_MAX_LATE_MS . ")\n";
     echo "  --version              Tampilkan versi war.php\n";
-    echo "  --clock-warn-ms N      Ambang warning selisih jam ms (default " . DEFAULT_CLOCK_WARN_MS . ")\n";
-    echo "  --clock-max-ms N       Batas toleransi selisih jam ms (default " . DEFAULT_CLOCK_MAX_MS . ")\n";
-    echo "  --clock-policy MODE    abort (default) | adjust | warn saat selisih > clock-max-ms\n";
     echo "  --voucher CODE         Kode voucher (default " . DEFAULT_VOUCHER . ")\n";
     echo "  --product-item ID      productItemId (default " . DEFAULT_PRODUCT_ITEM_ID . ")\n";
     echo "  --phone-number NUM     Nomor HP payload (default " . DEFAULT_PHONE_NUMBER . ")\n";
     echo "  --xrw STR              Override x-requested-with\n";
-    echo "  --retry N              Retry otomatis dengan token baru jika 406/network (default 0)\n";
-    echo "  --retry-delay-ms N     Jeda antar retry ms (default 1500)\n";
     echo "  --no-pay               Jangan lanjut payment setelah orderId\n";
-    echo "  --wait-master          Tunggu jika mastervps masih reconnect (dibatasi waktu target)\n";
-    echo "  --dry-run              Cek file, /health, dan clock saja tanpa /token atau inquiry\n";
+    echo "  --dry-run              Validasi input lokal tanpa panggilan Token API\n";
 }
 
 // ======================================================================
@@ -204,40 +361,21 @@ function isLoopbackHost(string $host): bool {
     return in_array($h, ['127.0.0.1', 'localhost', '::1'], true);
 }
 
-function resolveSecret(array $argv): string {
-    $secretFile = (string) argVal($argv, 'secret-file', getenv('MASTER_SECRET_FILE') ?: '');
-    if ($secretFile !== '') {
-        if (!is_file($secretFile)) {
-            throw new RuntimeException("File secret tidak ditemukan: {$secretFile}");
-        }
-        return trim((string) file_get_contents($secretFile));
-    }
-    $cliSecret = argVal($argv, 'secret', null);
-    if ($cliSecret !== null) {
-        return (string) $cliSecret;
-    }
-    $envSecret = getenv('MASTER_SECRET');
-    return $envSecret !== false ? (string) $envSecret : '';
-}
-
-function validateMasterConnectionConfig(string $masterUrl, string $secret, bool $allowInsecureHttp): void {
+function validateMasterConnectionConfig(string $masterUrl, bool $allowInsecureHttp): void {
     $parts = parse_url($masterUrl);
     if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
-        throw new RuntimeException("URL Master VPS tidak valid: {$masterUrl}");
+        throw new RuntimeException("URL Token API tidak valid: {$masterUrl}");
     }
     $scheme = strtolower($parts['scheme']);
     if (!in_array($scheme, ['http', 'https'], true)) {
-        throw new RuntimeException("Skema URL Master VPS harus http/https: {$masterUrl}");
+        throw new RuntimeException("Skema URL Token API harus http/https: {$masterUrl}");
     }
     $loopback = isLoopbackHost($parts['host']);
 
     if (!$loopback) {
-        $isDefaultMaster = $scheme === 'http'
-            && $parts['host'] === '8.219.114.40'
-            && (int) ($parts['port'] ?? 80) === 3389;
-        if ($scheme !== 'https' && !$allowInsecureHttp && !$isDefaultMaster) {
+        if ($scheme !== 'https' && !$allowInsecureHttp) {
             throw new RuntimeException(
-                "Koneksi ke Master VPS non-loopback ({$parts['host']}) wajib HTTPS agar token dan cookie terenkripsi "
+                "Koneksi ke Token API non-loopback ({$parts['host']}) wajib HTTPS agar token dan cookie terenkripsi "
                 . "(atau gunakan --allow-insecure-http jika berada di VPN/tunnel privat)."
             );
         }
@@ -252,7 +390,6 @@ function masterHttp(
     string $path,
     string $method,
     ?array $payload,
-    string $secret,
     int $timeoutMs = 30000,
     string $caCertPath = ''
 ): array {
@@ -261,9 +398,6 @@ function masterHttp(
 
     $ch = curl_init(rtrim($baseUrl, '/') . $path);
     $headers = ['content-type: application/json'];
-    if ($secret !== '') {
-        $headers[] = 'x-fire-secret: ' . $secret;
-    }
     $opts = [
         CURLOPT_RETURNTRANSFER    => true,
         CURLOPT_CUSTOMREQUEST     => $method,
@@ -346,6 +480,8 @@ function warmupGopayTls(array $env, int $budgetMs): void {
     curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $ms = (hrtime(true) - $t0) / 1_000_000;
+    $GLOBALS['WORKER_LOG_METRICS']['tlsMs'] = $ms;
+    $GLOBALS['WORKER_LOG_METRICS']['tlsHttp'] = $code;
     workerLine(sprintf('Pemanasan koneksi: HTTP %d (%.1fms)', $code, $ms));
 }
 
@@ -439,40 +575,16 @@ function loadTargetEpochMs(string $atArg, $atEpochArg, string $waktuFile, int $l
 // ======================================================================
 // CLOCK DRIFT & VALIDASI TOKEN / ENV
 // ======================================================================
-function evaluateMasterClock(array $healthResp): array {
-    $masterTime = (int) ($healthResp['json']['serverTimeMs'] ?? 0);
-    if ($masterTime <= 0) {
-        return ['available' => false, 'offsetMs' => 0, 'rttMs' => $healthResp['rttMs'] ?? 0];
-    }
-    $t0       = (int) ($healthResp['t0Ms'] ?? nowMs());
-    $t1       = (int) ($healthResp['t1Ms'] ?? $t0);
-    $rttMs    = max(0, $t1 - $t0);
-    $localMid = (int) round(($t0 + $t1) / 2);
-    $offsetMs = $masterTime - $localMid; // + = Master lebih maju dari Worker
-    $halfRtt  = (int) ceil($rttMs / 2);
-    $worstAbs = abs($offsetMs) + $halfRtt;
-
-    return [
-        'available' => true,
-        'masterMs'  => $masterTime,
-        'localMid'  => $localMid,
-        'rttMs'     => $rttMs,
-        'offsetMs'  => $offsetMs,
-        'halfRtt'   => $halfRtt,
-        'worstAbs'  => $worstAbs,
-    ];
-}
-
 function sanitizeHeaderValue(string $val): string {
     return str_replace(["\r", "\n", "\0"], '', $val);
 }
 
-function validateMintResponse(array $mintData, int $expectedCount): array {
+function validateMintResponse(array $mintData, int $requestedCount): array {
     $tokens = $mintData['tokens'] ?? null;
-    if (!is_array($tokens) || count($tokens) !== $expectedCount) {
+    if (!is_array($tokens) || count($tokens) < 1 || count($tokens) > $requestedCount) {
         $got = is_array($tokens) ? count($tokens) : 0;
         throw new RuntimeException(
-            "Jumlah token dari Master VPS tidak sesuai: butuh {$expectedCount}, diterima {$got} (tolak batch parsial)"
+            "Jumlah token dari Token API tidak valid: diminta maksimal {$requestedCount}, diterima {$got}"
         );
     }
 
@@ -489,16 +601,13 @@ function validateMintResponse(array $mintData, int $expectedCount): array {
             throw new RuntimeException("Token slot #" . ($idx + 1) . " korup/terpotong (len=" . strlen($rawTok) . ")");
         }
         if (isset($seen[$rawTok])) {
-            throw new RuntimeException("Token duplikat terdeteksi di respons Master VPS (slot #" . ($idx + 1) . ")");
+            throw new RuntimeException("Token duplikat terdeteksi di respons Token API (slot #" . ($idx + 1) . ")");
+        }
+        if (!isset($item['env']) || !is_array($item['env']) || trim((string) ($item['env']['userAgent'] ?? '')) === '') {
+            throw new RuntimeException("Browser env token slot #" . ($idx + 1) . " tidak lengkap (userAgent kosong)");
         }
         $seen[$rawTok] = true;
     }
-
-    $env = $mintData['env'] ?? null;
-    if (!is_array($env) || trim((string) ($env['userAgent'] ?? '')) === '') {
-        throw new RuntimeException("Browser env dari Master VPS tidak lengkap (userAgent kosong)");
-    }
-
     return $mintData;
 }
 
@@ -509,7 +618,7 @@ function assertReadyToFire(
     int $targetEpochMs,
     int $fireAtMs,
     int $maxLateMs,
-    ?int $tokenMintedLocalMs = null,
+    ?int $tokenClaimedLocalMs = null,
     int $maxTokenAgeMs = DEFAULT_MAX_TOKEN_AGE_MS
 ): int {
     if (!$prepared || count($handles) !== count($orders) || count($handles) === 0) {
@@ -522,13 +631,13 @@ function assertReadyToFire(
             )
         );
     }
-    if ($tokenMintedLocalMs !== null && $maxTokenAgeMs > 0) {
-        $tokenAgeMs = $fireAtMs - $tokenMintedLocalMs;
-        if ($tokenAgeMs > $maxTokenAgeMs) {
+    if ($tokenClaimedLocalMs !== null && $maxTokenAgeMs > 0) {
+        $claimAgeMs = $fireAtMs - $tokenClaimedLocalMs;
+        if ($claimAgeMs > $maxTokenAgeMs) {
             throw new RuntimeException(
                 sprintf(
-                    "Umur token terlalu tua sebelum kirim (%dms > max-token-age %dms); inquiry dibatalkan tanpa mengirim",
-                    $tokenAgeMs,
+                    "Waktu sejak klaim token terlalu lama sebelum kirim (%dms > max-token-age %dms); inquiry dibatalkan tanpa mengirim",
+                    $claimAgeMs,
                     $maxTokenAgeMs
                 )
             );
@@ -550,7 +659,6 @@ function assertReadyToFire(
 function prepareAndWaitForTarget(
     array $orders,
     array $tokens,
-    array $env,
     array $inquiryCfg,
     int $targetEpochMs,
     int $maxLateMs,
@@ -587,7 +695,7 @@ function prepareAndWaitForTarget(
             $warmed = true;
             $budget = (int) floor($remMs - DEFAULT_PREPARE_LEAD_MS - 100);
             if ($budget >= 250) {
-                $warmup($env, $budget);
+                $warmup($tokens[0]['env'], $budget);
             }
             continue;
         }
@@ -595,7 +703,7 @@ function prepareAndWaitForTarget(
         if (!$prepared && $remMs <= DEFAULT_PREPARE_LEAD_MS) {
             $tPrep0 = hrtime(true);
             foreach ($orders as $i => $ord) {
-                $handles[$i] = $builder($ord, (string) $tokens[$i]['token'], $env, $inquiryCfg);
+                $handles[$i] = $builder($ord, (string) $tokens[$i]['token'], $tokens[$i]['env'], $inquiryCfg);
             }
             $prepared = (count($handles) === count($orders));
             $prepMs = (hrtime(true) - $tPrep0) / 1_000_000;
@@ -622,83 +730,41 @@ function prepareAndWaitForTarget(
 }
 
 // ======================================================================
-// TOKEN + ENV REQUEST KE MASTER VPS (HANYA REQUEST TOKEN, TANPA RELOAD)
+// KLAIM TOKEN + ENV DARI CLOUDFLARE TOKEN API
 // ======================================================================
 function fetchTokensWithDeadline(
     string $masterUrl,
-    string $secret,
     string $caCertPath,
     int $count,
-    string $workerId,
-    string $firstUserId,
     int $targetEpochMs,
-    int $mintCutoffMs,
     int $tokenTimeoutMs = DEFAULT_TOKEN_TIMEOUT_MS
 ): array {
-    $lastErr = '';
-    for ($attempt = 1; $attempt <= 3; $attempt++) {
-        $leftMs = $targetEpochMs - nowMs();
-        if ($leftMs <= $mintCutoffMs) {
-            throw new RuntimeException(
-                "Batas aman waktu terlewati sebelum token siap (sisa {$leftMs}ms <= cutoff {$mintCutoffMs}ms); batal kirim inquiry"
-            );
-        }
-
-        // Beri ruang cukup bagi auto-reload + antrean 10 worker di Master VPS, tetap patuh deadline target
-        $capMs    = max($tokenTimeoutMs, $count * 12000);
-        $budgetMs = min($capMs, $leftMs - $mintCutoffMs);
-        if ($budgetMs < 250) {
-            throw new RuntimeException(
-                "Sisa budget waktu ke target terlalu sempit ({$budgetMs}ms); batal minta token"
-            );
-        }
-
-        $r = masterHttp($masterUrl, '/token', 'POST', [
-            'confirm'  => true,
-            'count'    => $count,
-            'env'      => true,
-            'workerId' => $workerId,
-            'userId'   => $firstUserId,
-        ], $secret, $budgetMs, $caCertPath);
-
-        if ($r['code'] === 200 && !empty($r['json']['ok'])) {
-            $validated = validateMintResponse($r['json'], $count);
-            // Untuk batch, token pertama bisa jauh lebih tua daripada waktu respons diterima.
-            // Selisih timestamp pada jam master tidak terpengaruh offset jam worker.
-            $serverTimeMs = (int) ($validated['serverTimeMs'] ?? 0);
-            $mintedTimes = array_map(
-                static fn(array $item): int => (int) ($item['mintedAt'] ?? 0),
-                $validated['tokens']
-            );
-            $oldestMintedAtMs = min($mintedTimes);
-            $validated['tokenAgeAtReceiptMs'] = ($serverTimeMs > 0 && $oldestMintedAtMs > 0 && $serverTimeMs >= $oldestMintedAtMs)
-                ? $serverTimeMs - $oldestMintedAtMs
-                : 0;
-            $afterLeft = $targetEpochMs - nowMs();
-            if ($afterLeft < $mintCutoffMs) {
-                throw new RuntimeException(
-                    "Token tiba terlalu lambat (sisa {$afterLeft}ms < cutoff {$mintCutoffMs}ms); inquiry dibatalkan agar tidak telat"
-                );
-            }
-            return $validated;
-        }
-
-        $errDetail = $r['error'] ?: ($r['json']['error'] ?? substr((string) $r['body'], 0, 220));
-        $lastErr = "HTTP {$r['code']} {$errDetail}";
-        workerStderr("[WARN] Request /token percobaan {$attempt}/3 gagal: {$lastErr}\n");
-
-        // Jangan retry kalau error 4xx (validasi / auth / anchor habis)
-        if ($r['code'] >= 400 && $r['code'] < 500) {
-            break;
-        }
-        $leftAfter = $targetEpochMs - nowMs();
-        if ($attempt < 3 && $leftAfter > $mintCutoffMs + 800) {
-            usleep(400000);
-        } else {
-            break;
-        }
+    $waitMs = min(STOCK_WAIT_TIMEOUT_MS, $targetEpochMs - nowMs() - DEFAULT_WARMUP_LEAD_MS - CLAIM_RESPONSE_MARGIN_MS);
+    if ($waitMs <= 0) throw new RuntimeException('Batas aman pemanasan koneksi terlewati sebelum klaim token');
+    $r = masterHttp($masterUrl, '/v1/claim', 'POST', [
+        'count' => $count, 'waitMs' => $waitMs, 'targetAt' => $targetEpochMs,
+        'allowPartial' => true,
+    ], max($tokenTimeoutMs, $waitMs + 10000), $caCertPath);
+    if ($r['code'] === 409 && ($r['json']['code'] ?? '') === 'STOCK_EMPTY') {
+        throw new RuntimeException("Tidak ada token tersedia sampai jadwal pemanasan koneksi; inquiry dibatalkan");
     }
-    throw new RuntimeException("Gagal mendapatkan token siap sebelum batas aman: {$lastErr}");
+    if ($r['code'] !== 200 || empty($r['json']['ok'])) {
+        $detail = $r['error'] ?: ($r['json']['error'] ?? substr((string) $r['body'], 0, 220));
+        throw new RuntimeException("Klaim batch /v1/claim gagal: HTTP {$r['code']} {$detail}");
+    }
+    $data = validateMintResponse($r['json'], $count);
+    $claimedAtLocalMs = nowMs();
+    foreach ($data['tokens'] as &$item) {
+        if ((int) ($item['expiresAt'] ?? 0) <= $targetEpochMs) {
+            throw new RuntimeException('Token dari API sudah kedaluwarsa pada target; inquiry dibatalkan');
+        }
+        $item['claimedAtLocalMs'] = $claimedAtLocalMs;
+    }
+    unset($item);
+    if ($targetEpochMs - nowMs() <= DEFAULT_WARMUP_LEAD_MS) {
+        throw new RuntimeException('Token tiba setelah jadwal pemanasan koneksi; inquiry dibatalkan');
+    }
+    return $data;
 }
 
 function buildInquiryHandle(array $order, string $token, array $env, array $cfg) {
@@ -761,9 +827,6 @@ function buildInquiryHandle(array $order, string $token, array $env, array $cfg)
         CURLOPT_SSL_VERIFYPEER    => true,
         CURLOPT_SSL_VERIFYHOST    => 2,
     ];
-    if (defined('CURLOPT_TCP_FASTOPEN')) {
-        $opts[CURLOPT_TCP_FASTOPEN] = 1;
-    }
     if (defined('CURL_HTTP_VERSION_2TLS')) {
         $opts[CURLOPT_HTTP_VERSION] = CURL_HTTP_VERSION_2TLS;
     }
@@ -772,6 +835,8 @@ function buildInquiryHandle(array $order, string $token, array $env, array $cfg)
         $opts[CURLOPT_SHARE] = $share;
     }
     curl_setopt_array($ch, $opts);
+    // Opsi ini opsional: kegagalan dukungan libcurl tidak boleh menghentikan opsi lain.
+    if (defined('CURLOPT_TCP_FASTOPEN')) @curl_setopt($ch, CURLOPT_TCP_FASTOPEN, 1);
     return $ch;
 }
 
@@ -905,9 +970,6 @@ function buildPaymentHandle(array $order, string $orderId, array $env, array $cf
         CURLOPT_SSL_VERIFYPEER    => true,
         CURLOPT_SSL_VERIFYHOST    => 2,
     ];
-    if (defined('CURLOPT_TCP_FASTOPEN')) {
-        $opts[CURLOPT_TCP_FASTOPEN] = 1;
-    }
     if (defined('CURL_HTTP_VERSION_2TLS')) {
         $opts[CURLOPT_HTTP_VERSION] = CURL_HTTP_VERSION_2TLS;
     }
@@ -916,6 +978,7 @@ function buildPaymentHandle(array $order, string $orderId, array $env, array $cf
         $opts[CURLOPT_SHARE] = $share;
     }
     curl_setopt_array($ch, $opts);
+    if (defined('CURLOPT_TCP_FASTOPEN')) @curl_setopt($ch, CURLOPT_TCP_FASTOPEN, 1);
 
     return [
         'ch'      => $ch,
@@ -1117,6 +1180,12 @@ if (flagSet($argv, 'help') || flagSet($argv, 'h')) {
     printUsage();
     return 0;
 }
+foreach (['retry', 'retry-delay-ms', 'wait-master', 'clock-warn-ms', 'clock-max-ms', 'clock-policy', 'mint-cutoff-ms'] as $removedOption) {
+    if (flagSet($argv, $removedOption) || argVal($argv, $removedOption, null) !== null) {
+        workerStderr("[FATAL] --{$removedOption} tidak tersedia pada mode satu panggilan Token API.\n");
+        return 1;
+    }
+}
 
 $masterUrl         = rtrim((string) argVal($argv, 'url', getenv('MASTER_URL') ?: DEFAULT_MASTER_URL), '/');
 $caCertPath        = (string) argVal($argv, 'cacert', getenv('MASTER_CACERT') ?: '');
@@ -1136,24 +1205,12 @@ $leadArg    = argVal($argv, 'lead-ms', null);
 $preMintMs      = max(1000, (int) argVal($argv, 'pre-mint-ms', DEFAULT_PRE_MINT_MS));
 $tokenTimeoutMs = max(500, (int) argVal($argv, 'token-timeout-ms', DEFAULT_TOKEN_TIMEOUT_MS));
 $maxTokenAgeMs  = max(5000, (int) argVal($argv, 'max-token-age-ms', DEFAULT_MAX_TOKEN_AGE_MS));
-$mintCutoffMs   = max(100, (int) argVal($argv, 'mint-cutoff-ms', DEFAULT_MINT_CUTOFF_MS));
 $maxLateMs      = max(0, (int) argVal($argv, 'max-late-ms', DEFAULT_MAX_LATE_MS));
 if ($preMintMs > $maxTokenAgeMs) {
     workerStderr("[FATAL] --pre-mint-ms ({$preMintMs}ms) melebihi --max-token-age-ms ({$maxTokenAgeMs}ms); token akan terlalu tua sebelum inquiry.\n");
     return 1;
 }
-$clockWarnMs   = max(0, (int) argVal($argv, 'clock-warn-ms', DEFAULT_CLOCK_WARN_MS));
-$clockMaxMs    = max($clockWarnMs, (int) argVal($argv, 'clock-max-ms', DEFAULT_CLOCK_MAX_MS));
-$clockPolicy   = strtolower((string) argVal($argv, 'clock-policy', 'abort'));
-if (!in_array($clockPolicy, ['abort', 'adjust', 'warn'], true)) {
-    workerStderr("[FATAL] --clock-policy harus abort, adjust, atau warn\n");
-    return 1;
-}
-
-$retryMax      = max(0, (int) argVal($argv, 'retry', 0));
-$retryDelayMs  = max(300, (int) argVal($argv, 'retry-delay-ms', 1500));
 $noPay         = flagSet($argv, 'no-pay') || flagSet($argv, 'no-payment');
-$waitMaster    = flagSet($argv, 'wait-master');
 $dryRun        = flagSet($argv, 'dry-run');
 $isLive        = !$dryRun;
 
@@ -1167,8 +1224,7 @@ $inquiryCfg = [
 ];
 
 try {
-    $secret = resolveSecret($argv);
-    validateMasterConnectionConfig($masterUrl, $secret, $allowInsecureHttp);
+    validateMasterConnectionConfig($masterUrl, $allowInsecureHttp);
     $orders        = loadOrders($ordersArg, $ordersFile, $limit);
     $leadMs        = loadLeadMs($leadArg, $leadFile);
     $targetEpochMs = loadTargetEpochMs($atArg, $atEpochArg, $waktuFile, $leadMs);
@@ -1181,106 +1237,20 @@ $modeLabel = count($orders) === 1
     ? 'SINGLE-ID (1 VPS = 1 ID)'
     : 'BATCH-PARALLEL (' . count($orders) . ' ID di 1 PC/VPS)';
 
-workerLine("Worker war.php v" . WORKER_VERSION . " ({$workerId}); Master {$masterUrl}");
-workerLine("Target " . formatWibMs($targetEpochMs) . " (epoch {$targetEpochMs}); lead {$leadMs}ms");
-workerLine("Mode {$modeLabel}; akun: " . implode(', ', array_map(fn($o) => $o['userId'] . '|' . $o['zoneId'], $orders)));
+workerHeader($workerId, $masterUrl, $modeLabel, $orders, $targetEpochMs, $leadMs, $dryRun);
 
 // ----------------------------------------------------------------------
-// PRE-FLIGHT CHECK KE MASTER VPS (DENGAN BATAS WAKTU TARGET & CLOCK RTT)
+// Tanpa preflight: satu-satunya request Token API dilakukan saat klaim batch.
 // ----------------------------------------------------------------------
-while (true) {
-    $leftToTarget = $targetEpochMs - nowMs();
-    if ($isLive && $leftToTarget <= $mintCutoffMs) {
-        workerStderr("[FATAL] Batas aman waktu terlewati saat pre-flight/wait-master (sisa {$leftToTarget}ms <= {$mintCutoffMs}ms).\n");
-        return 1;
-    }
-
-    $healthTimeoutMs = $isLive
-        ? min(8000, max(300, $leftToTarget - $mintCutoffMs))
-        : 8000;
-
-    $hc = masterHttp($masterUrl, '/health', 'GET', null, $secret, $healthTimeoutMs, $caCertPath);
-    if ($hc['code'] === 200 && !empty($hc['json']['ready'])) {
-        $clockInfo = evaluateMasterClock($hc);
-        $anchor    = $hc['json']['anchor'] ?? [];
-        workerLine(sprintf(
-            'Ready master serial=%s; anchor=#%s (%s/%s)',
-            (string) ($hc['json']['watchdog']['serial'] ?? '?'),
-            (string) ($anchor['anchorId'] ?? '?'),
-            (string) ($anchor['tokensMinted'] ?? 0),
-            (string) ($anchor['maxTokensPerAnchor'] ?? 10)
-        ));
-
-        if ($clockInfo['available']) {
-            $absOffset = abs($clockInfo['offsetMs']);
-            workerLine(sprintf(
-                'Selisih jam %+dms (RTT=%dms)%s',
-                $clockInfo['offsetMs'],
-                $clockInfo['rttMs'],
-                $absOffset > $clockWarnMs ? "; melebihi ambang {$clockWarnMs}ms" : ''
-            ));
-            if ($absOffset > $clockMaxMs) {
-                $driftMsg = sprintf(
-                    "Selisih jam Worker vs Master (%+dms, RTT=%dms) melampaui batas toleransi %dms",
-                    $clockInfo['offsetMs'],
-                    $clockInfo['rttMs'],
-                    $clockMaxMs
-                );
-                if ($clockPolicy === 'abort') {
-                    if ($isLive) {
-                        workerStderr("[FATAL] {$driftMsg} (policy=abort). Sinkronkan NTP atau pakai --clock-policy adjust|warn.\n");
-                        return 1;
-                    }
-                    workerLine("{$driftMsg} (dry-run; mode live akan abort dengan policy=abort)");
-                } elseif ($clockPolicy === 'adjust') {
-                    // Positif offset = Master lebih maju -> kurangi waktu tunggu lokal
-                    $targetEpochMs -= $clockInfo['offsetMs'];
-                    workerLine(sprintf(
-                        'Menyesuaikan target lokal %+dms -> %s (epoch %d)',
-                        -$clockInfo['offsetMs'],
-                        formatWibMs($targetEpochMs),
-                        $targetEpochMs
-                    ));
-                } else {
-                    workerLine("{$driftMsg} (policy=warn, tetap lanjut)");
-                }
-            }
-        } else {
-            workerLine('Selisih jam Master belum tersedia');
-        }
-        break;
-    }
-
-    if ($hc['code'] === 401) {
-        workerStderr("[FATAL] Secret Master VPS salah (HTTP 401).\n");
-        return 1;
-    }
-
-    $msg = "HTTP {$hc['code']} " . ($hc['error'] ?: ($hc['json']['error'] ?? substr((string) $hc['body'], 0, 140)));
-    if (!$waitMaster || !$isLive) {
-        workerLine("Master VPS belum siap: {$msg}");
-        if (!$isLive) break;
-        workerStderr("[FATAL] Master VPS belum siap. Jalankan dengan --wait-master jika ingin menunggu reconnect.\n");
-        return 1;
-    }
-
-    $leftAfterErr = $targetEpochMs - nowMs();
-    if ($leftAfterErr <= $mintCutoffMs + 1500) {
-        workerStderr("[FATAL] Batas aman waktu terlewati saat menunggu Master VPS ({$msg}, sisa {$leftAfterErr}ms).\n");
-        return 1;
-    }
-    $waitStepSec = min(5, max(1, (int) floor(($leftAfterErr - $mintCutoffMs) / 1000)));
-    workerLine("Master VPS belum siap ({$msg}); cek ulang {$waitStepSec}s");
-    sleep($waitStepSec);
-}
-
 if (!$isLive) {
-    workerLine('Mode --dry-run aktif: tidak mengirim /token atau inquiry');
+    workerLine('Mode --dry-run aktif: validasi input lokal tanpa panggilan Token API');
+    workerLine('Eksekusi dry-run selesai', null, 'DONE');
+    workerLogSummary($orders, [], 0, 'SKIPPED (DRY-RUN)');
     return 0;
 }
 
 // ----------------------------------------------------------------------
-// FASE 1: MINT TOKEN + ENV DARI MASTER VPS (T - preMintMs, TANPA /fresh)
+// FASE 1: KLAIM TOKEN + ENV DARI CLOUDFLARE TOKEN API
 // ----------------------------------------------------------------------
 $mintAt = $targetEpochMs - $preMintMs;
 if ($mintAt > nowMs()) {
@@ -1288,51 +1258,47 @@ if ($mintAt > nowMs()) {
     sleepUntilWallMs($mintAt);
 }
 
-workerLine('Meminta ' . count($orders) . ' token ke Master VPS');
+workerLine('Meminta ' . count($orders) . ' token ke Cloudflare Token API');
 $tMint0 = hrtime(true);
 try {
     $mintData = fetchTokensWithDeadline(
         $masterUrl,
-        $secret,
         $caCertPath,
         count($orders),
-        $workerId,
-        $orders[0]['userId'],
         $targetEpochMs,
-        $mintCutoffMs,
         $tokenTimeoutMs
     );
 } catch (Throwable $e) {
     workerStderr("[FATAL] " . $e->getMessage() . "\n");
     return 1;
 }
-$tokenMintedLocalEstimateMs = nowMs() - (int) ($mintData['tokenAgeAtReceiptMs'] ?? 0);
+$oldestClaimedLocalMs = min(array_column($mintData['tokens'], 'claimedAtLocalMs'));
 $mintElapsedMs = (hrtime(true) - $tMint0) / 1_000_000;
 
 $tokens = $mintData['tokens'];
-$env    = $mintData['env'];
+$activeOrders = array_slice($orders, 0, count($tokens));
 
 workerLine(sprintf(
-    'Token siap %d/%d dalam %.1fms; antrean=%dms; anchor=#%s (%d/%d); cookies=%d',
+    'Token siap %d/%d dalam %.1fms; env per token; cookieHeader token pertama=%d byte',
     count($tokens),
     count($orders),
     $mintElapsedMs,
-    (int) ($mintData['waitMs'] ?? 0),
-    (string) ($mintData['anchor']['anchorId'] ?? '?'),
-    (int) ($mintData['anchor']['tokensMinted'] ?? 0),
-    (int) ($mintData['anchor']['maxTokensPerAnchor'] ?? 10),
-    count((array) ($env['cookieNames'] ?? []))
+    strlen((string) ($tokens[0]['env']['cookieHeader'] ?? ''))
 ));
+foreach (array_slice($orders, count($tokens)) as $orderWithoutToken) {
+    workerLine(sprintf('[%s|%s] Tidak diproses: token tidak tersedia',
+        $orderWithoutToken['userId'], $orderWithoutToken['zoneId']), null, 'SKIP');
+}
 
 // ----------------------------------------------------------------------
 // FASE 3 & 4: WARM-UP TLS + PREPARE HANDLES + CEK KETERLAMBATAN + FIRE
 // ----------------------------------------------------------------------
 try {
-    $armed    = prepareAndWaitForTarget($orders, $tokens, $env, $inquiryCfg, $targetEpochMs, $maxLateMs);
+    $armed    = prepareAndWaitForTarget($activeOrders, $tokens, $inquiryCfg, $targetEpochMs, $maxLateMs);
     $handles  = $armed['handles'];
     $fireAtMs = $armed['fireAtMs'];
     // Cek ulang keterlambatan, kelengkapan handle, & umur token tepat sebelum executePreparedHandles()
-    $deltaMs  = assertReadyToFire(true, $handles, $orders, $targetEpochMs, nowMs(), $maxLateMs, $tokenMintedLocalEstimateMs, $maxTokenAgeMs);
+    $deltaMs  = assertReadyToFire(true, $handles, $activeOrders, $targetEpochMs, nowMs(), $maxLateMs, $oldestClaimedLocalMs, $maxTokenAgeMs);
 } catch (Throwable $e) {
     workerStderr("[FATAL] " . $e->getMessage() . "\n");
     return 1;
@@ -1340,21 +1306,22 @@ try {
 
 workerLine(sprintf('Mengirim %d request; target %s; delta %+dms', count($handles), formatWibMs($fireAtMs), $deltaMs));
 
-$results = executePreparedHandles($orders, $handles);
+$results = executePreparedHandles($activeOrders, $handles);
 
 $outLines = [];
-$retryOrders = [];
 $successOrders = [];
+$latestLogResults = [];
 foreach ($results as $i => $r) {
+    $latestLogResults[$r['userId'] . '|' . $r['zoneId']] = $r;
     workerLine(sprintf(
-        '[%s|%s] HTTP %d%s%s%s',
+        "[%s|%s]\nHTTP %d%s%s%s",
         $r['userId'],
         $r['zoneId'],
         $r['status'],
         $r['orderId'] ? " orderId={$r['orderId']}" : '',
         $r['msg'] !== '' ? " msg=\"{$r['msg']}\"" : '',
         $r['errno'] ? " errno={$r['errno']}" : ''
-    ), $r['completedAt']);
+    ), $r['completedAt'], $r['verdict'] === 'success' ? 'OK' : 'FAIL');
     $outLines[] = implode('|', [
         $r['userId'],
         $r['zoneId'],
@@ -1368,78 +1335,9 @@ foreach ($results as $i => $r) {
         $successOrders[$key] = [
             'order'   => ['userId' => $r['userId'], 'zoneId' => $r['zoneId']],
             'orderId' => (string) $r['orderId'],
-            'env'     => $env,
+            'env'     => $tokens[$i]['env'],
             'token'   => (string) ($tokens[$i]['token'] ?? ''),
         ];
-    }
-    if (in_array($r['verdict'], ['captcha', 'network'], true)) {
-        $retryOrders[] = ['userId' => $r['userId'], 'zoneId' => $r['zoneId']];
-    }
-}
-
-// ----------------------------------------------------------------------
-// FASE 5: OPSIONAL RETRY DENGAN TOKEN BARU (--retry N)
-// ----------------------------------------------------------------------
-$attempt = 0;
-while ($retryMax > $attempt && !empty($retryOrders)) {
-    $attempt += 1;
-    workerLine("Retry {$attempt}/{$retryMax}: tunggu {$retryDelayMs}ms lalu minta token baru untuk " . count($retryOrders) . ' order');
-    usleep($retryDelayMs * 1000);
-    try {
-        $retryDeadline = nowMs() + max(65000, count($retryOrders) * 12000);
-        $rMint   = fetchTokensWithDeadline(
-            $masterUrl,
-            $secret,
-            $caCertPath,
-            count($retryOrders),
-            $workerId,
-            $retryOrders[0]['userId'],
-            $retryDeadline,
-            250
-        );
-        $rTokens  = $rMint['tokens'];
-        $rEnv     = $rMint['env'];
-        $rHandles = [];
-        foreach ($retryOrders as $i => $ord) {
-            $rHandles[$i] = buildInquiryHandle($ord, (string) $rTokens[$i]['token'], $rEnv, $inquiryCfg);
-        }
-        $rResults = executePreparedHandles($retryOrders, $rHandles);
-        $nextRetry = [];
-        foreach ($rResults as $i => $r) {
-            workerLine(sprintf(
-                '[%s|%s] Retry %d HTTP %d%s%s',
-                $r['userId'],
-                $r['zoneId'],
-                $attempt,
-                $r['status'],
-                $r['orderId'] ? " orderId={$r['orderId']}" : '',
-                $r['msg'] !== '' ? " msg=\"{$r['msg']}\"" : ''
-            ), $r['completedAt']);
-            $outLines[] = implode('|', [
-                $r['userId'],
-                $r['zoneId'],
-                $r['status'],
-                (string) ($r['orderId'] ?? ''),
-                'retry' . $attempt . ':' . $r['verdict'],
-                str_replace(['|', "\r", "\n"], ' ', $r['msg'] ?: $r['err']),
-            ]);
-            if ($r['verdict'] === 'success' && !empty($r['orderId'])) {
-                $key = $r['userId'] . '|' . $r['zoneId'];
-                $successOrders[$key] = [
-                    'order'   => ['userId' => $r['userId'], 'zoneId' => $r['zoneId']],
-                    'orderId' => (string) $r['orderId'],
-                    'env'     => $rEnv,
-                    'token'   => (string) ($rTokens[$i]['token'] ?? ''),
-                ];
-            }
-            if (in_array($r['verdict'], ['captcha', 'network'], true)) {
-                $nextRetry[] = ['userId' => $r['userId'], 'zoneId' => $r['zoneId']];
-            }
-        }
-        $retryOrders = $nextRetry;
-    } catch (Throwable $e) {
-        workerStderr("[WARN] Retry #{$attempt} gagal: " . $e->getMessage() . "\n");
-        break;
     }
 }
 
@@ -1450,17 +1348,24 @@ workerLine("Hasil disimpan ke {$outFile}");
 
 if ($noPay) {
     workerLine('Payment dilewati (--no-pay)');
+    $paymentLogStatus = 'SKIPPED (--no-pay)';
 } elseif (!empty($successOrders)) {
     $paid = runPaymentForOrders(array_values($successOrders), $inquiryCfg);
-    workerLine("Payment selesai: {$paid}/" . count($successOrders) . ' order berhasil');
+    workerLine("Payment link tersedia: {$paid}/" . count($successOrders) . ' order');
+    $paymentLogStatus = "LINK AVAILABLE {$paid}/" . count($successOrders);
 } else {
     workerLine('Tidak ada orderId sukses; payment dilewati');
+    $paymentLogStatus = 'SKIPPED';
 }
 
+workerLine('Eksekusi selesai', null, 'DONE');
+workerLogSummary($orders, $latestLogResults, count($outLines), $paymentLogStatus);
 return 0;
 }
 
 if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === realpath(__FILE__)) {
     startWorkerLog();
-    exit(runWorkerCli($_SERVER['argv'] ?? []));
+    $exitCode = runWorkerCli($_SERVER['argv'] ?? []);
+    if ($exitCode !== 0) workerLine('Eksekusi dihentikan (exit code ' . $exitCode . ')', null, 'FAIL');
+    exit($exitCode);
 }
