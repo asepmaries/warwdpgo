@@ -1,10 +1,11 @@
 <?php
 /**
- * workervps/war.php — Worker VPS script tunggal untuk GoPay WDP War.
+ * workervps/war.php ā€” Worker VPS script tunggal untuk GoPay WDP War.
  *
  * Konsep:
  *   - Normal (10 VPS)  : isi 1 baris `userId|zoneId` di user_server_wdp.txt per VPS.
  *   - Fallback (1 PC)  : isi sampai 10 baris `userId|zoneId` di user_server_wdp.txt.
+ *   - Jeda inquiry diatur melalui DEFAULT_INQUIRY_GAP_MS (default 300 ms).
  *
  * File input (satu folder dengan war.php):
  *   - waktu.txt           : jam target WIB (HH:MM atau HH:MM:SS[.mmm])
@@ -35,7 +36,8 @@ error_reporting(E_ALL & ~E_DEPRECATED);
 // ======================================================================
 // KONFIGURASI DEFAULT (tanpa hardcoded secret produksi)
 // ======================================================================
-const WORKER_VERSION               = '2.5.4';
+const WORKER_VERSION               = '2.5.5';
+const DEFAULT_INQUIRY_GAP_MS       = 300;   // Jeda antar awal inquiry (ms); 0 = batch paralel
 const DEFAULT_MASTER_URL           = 'https://wdp.mysuperapps.my.id';
 const DEFAULT_VOUCHER              = 'WARWDPGG';
 const DEFAULT_PRODUCT_ID           = 19;
@@ -162,6 +164,7 @@ function workerHeader(string $workerId, string $masterUrl, string $mode, array $
     workerField('Target', formatWibMs($targetEpochMs), '36');
     workerField('Epoch', (string) $targetEpochMs);
     workerField('Lead', sprintf('%+d ms', $leadMs));
+    workerField('Inquiry gap', DEFAULT_INQUIRY_GAP_MS . ' ms');
     workerOutput(str_repeat('-', 60) . "\n\n", '90');
     workerEmitLine('INIT', 'Worker started', $GLOBALS['WORKER_LOG_STARTED'] ?? null);
     $GLOBALS['WORKER_LOG_HEADER'] = true;
@@ -177,7 +180,7 @@ function workerLogSummary(array $orders, array $latest, int $totalRequests, stri
     $failed = 0;
     foreach ($latest as $r) {
         if ($r['verdict'] === 'success') $success++;
-        else $failed++;
+        elseif ($r['verdict'] !== 'not_sent') $failed++;
     }
     $rule = str_repeat('=', 60);
     workerOutput("\n{$rule}\n  SESSION SUMMARY\n{$rule}\n", '36');
@@ -202,7 +205,8 @@ function workerLogSummary(array $orders, array $latest, int $totalRequests, stri
     workerSummarySection('ACCOUNT RESULT');
     $labels = ['success'=>'ORDER CREATED', 'stop'=>'VOUCHER OUT OF STOCK', 'captcha'=>'CAPTCHA ERROR',
         'suspicious'=>'HTTP 429', 'skip_user'=>'ALREADY REDEEMED / LIMIT', 'user_invalid'=>'INVALID USER',
-        'bad_request'=>'BAD REQUEST', 'network'=>'NETWORK ERROR', 'unknown'=>'UNKNOWN'];
+        'bad_request'=>'BAD REQUEST', 'network'=>'NETWORK ERROR', 'unknown'=>'UNKNOWN',
+        'not_sent'=>'NOT PROCESSED'];
     if (count($orders) === 1) {
         $order = $orders[0];
         workerField('User ID', (string) $order['userId'], '33');
@@ -337,7 +341,8 @@ function printUsage(): void {
     echo "  --lead-ms N            Override lead.txt (negatif=sebelum war, positif=setelah)\n";
     echo "  --orders \"u:z,...\"     Override user_server_wdp.txt\n";
     echo "  --orders-file PATH     Path file order (default ./user_server_wdp.txt)\n";
-    echo "  --limit N              Ambil N order pertama saja\n\n";
+    echo "  --limit N              Ambil N order pertama saja\n";
+    echo "  Jeda inquiry           " . DEFAULT_INQUIRY_GAP_MS . " ms (ubah DEFAULT_INQUIRY_GAP_MS di awal script)\n";
     echo "Opsi Batas Waktu, Jam & Eksekusi:\n";
     echo "  --pre-mint-ms N        Jadwal satu klaim batch sebelum target (default " . DEFAULT_PRE_MINT_MS . ")\n";
     echo "  --token-timeout-ms N   Timeout koneksi klaim batch (default " . DEFAULT_TOKEN_TIMEOUT_MS . ")\n";
@@ -877,32 +882,111 @@ function classifyInquiryResult(array $order, int $code, int $errno, ?string $bod
     ];
 }
 
-function executePreparedHandles(array $orders, array $handles): array {
+function inquiryScheduledAt(int $firstTargetMs, int $index, int $gapMs): int {
+    return $firstTargetMs + $index * $gapMs;
+}
+
+function executePreparedHandles(
+    array $orders,
+    array $handles,
+    int $firstTargetMs,
+    int $gapMs,
+    int $maxLateMs,
+    array $tokens,
+    int $maxTokenAgeMs
+): array {
     $mh = curl_multi_init();
-    foreach ($handles as $ch) {
-        curl_multi_add_handle($mh, $ch);
-    }
-
-    $startedAt = microtime(true);
-    do {
-        $status = curl_multi_exec($mh, $running);
-        if ($running > 0) {
-            $sel = curl_multi_select($mh, 0.05);
-            if ($sel === -1) usleep(500);
-        }
-    } while ($running > 0 && $status === CURLM_OK);
-
     $results = [];
-    foreach ($handles as $i => $ch) {
-        $body  = curl_multi_getcontent($ch);
-        $code  = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $errno = curl_errno($ch);
-        $err   = curl_error($ch);
-        $totalSec = (float) curl_getinfo($ch, CURLINFO_TOTAL_TIME);
-        curl_multi_remove_handle($mh, $ch);
-        $results[$i] = classifyInquiryResult($orders[$i], $code, $errno, is_string($body) ? $body : null, $err);
-        $results[$i]['completedAt'] = formatWallTime4($totalSec > 0 ? $startedAt + $totalSec : microtime(true));
+    $active = [];
+    $next = 0;
+    $count = count($handles);
+    $running = 0;
+
+    // Handle yang sudah aktif tetap diproses saat menunggu jadwal berikutnya.
+    // Semua jadwal dihitung dari target inquiry pertama, bukan dari respons sebelumnya.
+    while ($next < $count || $active) {
+        while ($next < $count) {
+            $scheduledMs = inquiryScheduledAt($firstTargetMs, $next, $gapMs);
+            $now = nowMs();
+            if ($now < $scheduledMs) break;
+
+            $i = $next++;
+            $token = $tokens[$i];
+            $reason = '';
+            if ($now - $scheduledMs > $maxLateMs) {
+                $reason = 'Batas keterlambatan inquiry terlewati';
+            } elseif ((int) ($token['expiresAt'] ?? 0) <= $now) {
+                $reason = 'Token kedaluwarsa sebelum jadwal inquiry';
+            } elseif ($maxTokenAgeMs > 0 && $now - (int) $token['claimedAtLocalMs'] > $maxTokenAgeMs) {
+                $reason = 'Batas umur token terlewati';
+            } elseif (curl_multi_add_handle($mh, $handles[$i]) !== CURLM_OK) {
+                $reason = 'Gagal menambahkan handle inquiry';
+            }
+
+            if ($reason !== '') {
+                $results[$i] = classifyInquiryResult($orders[$i], 0, 0, null, $reason);
+                $results[$i]['verdict'] = 'not_sent';
+                $results[$i]['msg'] = $reason;
+                $results[$i]['completedAt'] = formatWallTime4();
+                continue;
+            }
+            $active[$i] = ['ch' => $handles[$i], 'scheduledMs' => $scheduledMs, 'startedAt' => microtime(true)];
+        }
+
+        if ($active) {
+            do {
+                $status = curl_multi_exec($mh, $running);
+            } while (defined('CURLM_CALL_MULTI_PERFORM') && $status === CURLM_CALL_MULTI_PERFORM);
+
+            if ($status !== CURLM_OK) {
+                foreach ($active as $i => $entry) {
+                    $results[$i] = classifyInquiryResult($orders[$i], 0, 0, null, 'cURL multi error ' . $status);
+                    $results[$i]['completedAt'] = formatWallTime4();
+                    curl_multi_remove_handle($mh, $entry['ch']);
+                }
+                $active = [];
+                // Tidak kirim inquiry baru jika multi handle sudah bermasalah.
+                for (; $next < $count; $next++) {
+                    $results[$next] = classifyInquiryResult($orders[$next], 0, 0, null, 'cURL multi error');
+                    $results[$next]['verdict'] = 'not_sent';
+                    $results[$next]['msg'] = 'Batch dihentikan karena cURL multi error';
+                    $results[$next]['completedAt'] = formatWallTime4();
+                }
+                break;
+            }
+
+            while ($info = curl_multi_info_read($mh)) {
+                if ($info['msg'] !== CURLMSG_DONE) continue;
+                $ch = $info['handle'];
+                foreach ($active as $i => $entry) {
+                    if ($entry['ch'] !== $ch) continue;
+                    $body = curl_multi_getcontent($ch);
+                    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                    $errno = (int) $info['result'];
+                    $err = curl_error($ch);
+                    $results[$i] = classifyInquiryResult($orders[$i], $code, $errno, is_string($body) ? $body : null, $err);
+                    $results[$i]['completedAt'] = formatWallTime4();
+                    curl_multi_remove_handle($mh, $ch);
+                    unset($active[$i]);
+                    break;
+                }
+            }
+        }
+
+        // Jangan menunggu respons lama melebihi waktu inquiry berikutnya.
+        $waitMs = $next < $count
+            ? max(0, min(50, inquiryScheduledAt($firstTargetMs, $next, $gapMs) - nowMs()))
+            : 50;
+        if ($waitMs === 0) continue;
+        if ($active) {
+            $sel = curl_multi_select($mh, $waitMs / 1000);
+            if ($sel === -1) usleep((int) min(500, $waitMs * 1000));
+        } elseif ($next < $count) {
+            usleep($waitMs * 1000);
+        }
     }
+    curl_multi_close($mh);
+    ksort($results); // Pertahankan indeks asal agar pasangan order/token tidak berubah.
     return $results;
 }
 
@@ -1228,6 +1312,9 @@ try {
     $orders        = loadOrders($ordersArg, $ordersFile, $limit);
     $leadMs        = loadLeadMs($leadArg, $leadFile);
     $targetEpochMs = loadTargetEpochMs($atArg, $atEpochArg, $waktuFile, $leadMs);
+    if (DEFAULT_INQUIRY_GAP_MS < 0) {
+        throw new RuntimeException('DEFAULT_INQUIRY_GAP_MS tidak boleh negatif');
+    }
 } catch (Throwable $e) {
     workerStderr("[FATAL] " . $e->getMessage() . "\n");
     return 1;
@@ -1235,7 +1322,8 @@ try {
 
 $modeLabel = count($orders) === 1
     ? 'SINGLE-ID (1 VPS = 1 ID)'
-    : 'BATCH-PARALLEL (' . count($orders) . ' ID di 1 PC/VPS)';
+    : (DEFAULT_INQUIRY_GAP_MS === 0 ? 'BATCH-PARALLEL' : 'STAGGERED-INQUIRY')
+        . ' (' . count($orders) . ' ID di 1 PC/VPS)';
 
 workerHeader($workerId, $masterUrl, $modeLabel, $orders, $targetEpochMs, $leadMs, $dryRun);
 
@@ -1244,6 +1332,12 @@ workerHeader($workerId, $masterUrl, $modeLabel, $orders, $targetEpochMs, $leadMs
 // ----------------------------------------------------------------------
 if (!$isLive) {
     workerLine('Mode --dry-run aktif: validasi input lokal tanpa panggilan Token API');
+    foreach ($orders as $i => $order) {
+        workerLine(sprintf('Jadwal inquiry #%d [%s|%s]: %s (offset %+dms)',
+            $i + 1, $order['userId'], $order['zoneId'],
+            formatWibMs(inquiryScheduledAt($targetEpochMs, $i, DEFAULT_INQUIRY_GAP_MS)),
+            $leadMs + $i * DEFAULT_INQUIRY_GAP_MS));
+    }
     workerLine('Eksekusi dry-run selesai', null, 'DONE');
     workerLogSummary($orders, [], 0, 'SKIPPED (DRY-RUN)');
     return 0;
@@ -1304,9 +1398,11 @@ try {
     return 1;
 }
 
-workerLine(sprintf('Mengirim %d request; target %s; delta %+dms', count($handles), formatWibMs($fireAtMs), $deltaMs));
+workerLine(sprintf('Mengirim batch %d request; target pertama %s; delta %+dms; gap %dms',
+    count($handles), formatWibMs($targetEpochMs), $deltaMs, DEFAULT_INQUIRY_GAP_MS));
 
-$results = executePreparedHandles($activeOrders, $handles);
+$results = executePreparedHandles($activeOrders, $handles, $targetEpochMs,
+    DEFAULT_INQUIRY_GAP_MS, $maxLateMs, $tokens, $maxTokenAgeMs);
 
 $outLines = [];
 $successOrders = [];
@@ -1321,7 +1417,7 @@ foreach ($results as $i => $r) {
         $r['orderId'] ? " orderId={$r['orderId']}" : '',
         $r['msg'] !== '' ? " msg=\"{$r['msg']}\"" : '',
         $r['errno'] ? " errno={$r['errno']}" : ''
-    ), $r['completedAt'], $r['verdict'] === 'success' ? 'OK' : 'FAIL');
+    ), $r['completedAt'], $r['verdict'] === 'success' ? 'OK' : ($r['verdict'] === 'not_sent' ? 'SKIP' : 'FAIL'));
     $outLines[] = implode('|', [
         $r['userId'],
         $r['zoneId'],
@@ -1359,7 +1455,7 @@ if ($noPay) {
 }
 
 workerLine('Eksekusi selesai', null, 'DONE');
-workerLogSummary($orders, $latestLogResults, count($outLines), $paymentLogStatus);
+workerLogSummary($orders, $latestLogResults, count(array_filter($results, static fn($r) => $r['verdict'] !== 'not_sent')), $paymentLogStatus);
 return 0;
 }
 
